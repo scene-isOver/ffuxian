@@ -51,13 +51,24 @@ def _freeze_layers(model: nn.Module, freeze_layers: int) -> None:
 
 
 # ===================== 三种分类器实现 =====================
+# 下游分类头一览（答辩/写作时被问"线性还是非线性"直接看这里）：
+#   TransformerClassifier   : 线性头（HF 自带，[CLS] -> Linear(hidden, 2)）
+#   MLPTransformerClassifier: 非线性头（Linear(hidden, 256) -> GELU -> Linear(256, 2)）
+#   TKEBertClassifier       : 非线性头（Linear -> Tanh -> Linear，再叠加知识嵌入）
+#   RoBertFusionClassifier  : 非线性头（BiGRU + TextCNN 拼接 -> ReLU -> Linear）
+# 当前五个分类器中，tiny_bert / distil_roberta / bert / roberta_plain 用
+# MLPTransformerClassifier（mlp_head=True），tke_bert 用 TKEBertClassifier。
+
+
 # 普通 HF 序列分类器：tiny_bert、distil_roberta、bert 三个都直接用它。
+# 注意：它的头部是 HF 自带的**单层线性层**，只有 spec.mlp_head=False 时才会走到这里。
 class TransformerClassifier(nn.Module):
     """HF ``AutoModelForSequenceClassification``, as used by bert-safe-chat/train.py."""
 
     def __init__(self, model_name: str, num_classes: int = 2, dropout: float = 0.1,
                  freeze_layers: int = 0):
         super().__init__()
+        # local_files_only=True：只读本地权重，缺文件直接报错，不会偷偷联网下载
         self.encoder = AutoModelForSequenceClassification.from_pretrained(
             model_name, num_labels=num_classes, hidden_dropout_prob=dropout,
             local_files_only=True)
@@ -66,28 +77,30 @@ class TransformerClassifier(nn.Module):
     def forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None,
                 toxic_ids: Optional[torch.Tensor] = None,
                 stance_ids: Optional[torch.Tensor] = None):
+        # toxic_ids / stance_ids 是 TKE 专用输入，这个类不用，保留参数只为统一签名
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        return outputs.logits
+        return outputs.logits          # (B, 2)，第二列是"有毒"的 logit
 
 
-# Stage-1 专用：HF 编码器 + 两层 MLP 头（hidden -> 256 -> 2），
-# 为 tiny_bert / distil_roberta 提供非线性下游分类器。
+# Stage-1 / Stage-2 通用：HF 编码器 + 两层 MLP 头（hidden -> 256 -> 2），
+# 这是**非线性分类头**：中间那层 GELU 让模型能拟合"概率—标签"的非线性边界。
 class MLPTransformerClassifier(nn.Module):
     """HF encoder (AutoModel) with a two-layer MLP classification head."""
 
     def __init__(self, model_name: str, num_classes: int = 2, dropout: float = 0.1,
                  freeze_layers: int = 0, fc_hidden_dim: int = 256):
         super().__init__()
+        # AutoModel 只出编码器，不带头部；头部由下面的 classifier 自己拼
         self.encoder = AutoModel.from_pretrained(model_name, local_files_only=True)
-        hidden = self.encoder.config.hidden_size
-        self.dropout = nn.Dropout(dropout)
+        hidden = self.encoder.config.hidden_size      # 骨干隐层维度（tiny=256, bert=768）
+        self.dropout = nn.Dropout(dropout)            # 进头部前先做一次 dropout 防过拟合
         self.classifier = nn.Sequential(
-            nn.Linear(hidden, fc_hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(fc_hidden_dim, num_classes),
+            nn.Linear(hidden, fc_hidden_dim),         # 第一层：hidden -> 256
+            nn.GELU(),                                # 非线性激活（关键：去掉这行就退化成线性头）
+            nn.Dropout(dropout),                      # 中间层后再 dropout
+            nn.Linear(fc_hidden_dim, num_classes),    # 输出层：256 -> 2
         )
         _freeze_layers(self.encoder, freeze_layers)
 
@@ -97,7 +110,7 @@ class MLPTransformerClassifier(nn.Module):
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        cls = outputs.last_hidden_state[:, 0, :]
+        cls = outputs.last_hidden_state[:, 0, :]      # 取 [CLS] 位置的句子表示
         return self.classifier(self.dropout(cls))
 
 
@@ -159,16 +172,20 @@ class TKEBertClassifier(nn.Module):
                  freeze_layers: int = 0, fc_hidden_dim: int = 256):
         super().__init__()
         self.bert = AutoModel.from_pretrained(model_name, local_files_only=True)
-        hidden = self.bert.config.hidden_size
+        hidden = self.bert.config.hidden_size           # 768（bert-base-chinese）
 
-        # index 0 = no knowledge, 1..5 = the five ToxiCN lexicon categories
+        # 两路知识嵌入，维度与词嵌入一致，直接相加：
+        #   toxic_embeddings : 0 = 无知识, 1..5 = 五类词表（general/LGBT/region/sexism/racism）
+        #   stance_embeddings: 0/1 两档立场（仓库缺少 attack_stance.json，实际全填 0）
         self.toxic_embeddings = nn.Embedding(num_toxic_types, hidden)
         self.stance_embeddings = nn.Embedding(2, hidden)
-        nn.init.normal_(self.toxic_embeddings.weight, std=0.02)
+        nn.init.normal_(self.toxic_embeddings.weight, std=0.02)   # 小方差初始化，避免扰动预训练词向量
         nn.init.normal_(self.stance_embeddings.weight, std=0.02)
 
-        self.dropout = nn.Dropout(dropout)
-        self.embedding_projection = nn.Linear(hidden, hidden)
+        self.dropout = nn.Dropout(dropout)                        # 0.5，TKE 原始实现就是 0.5
+        self.embedding_projection = nn.Linear(hidden, hidden)     # 池化后的投影层
+        # **非线性**分类头：Linear(hidden,256) -> Tanh -> Linear(256,2)
+        # Tanh 是这里的非线性来源，所以 TKE-BERT 的下游不是线性分类器
         self.classifier = nn.Sequential(
             nn.Linear(hidden, fc_hidden_dim),
             nn.Tanh(),
@@ -201,8 +218,9 @@ class TKEBertClassifier(nn.Module):
         sequence_output = self.bert.encoder(embeds, attention_mask=extended_mask)[0]
         pooled = self.bert.pooler(sequence_output)
 
+        # 池化向量先过 dropout + 线性投影，再 tanh 压到 [-1,1]，最后进两层 FFNN
         hidden = torch.tanh(self.embedding_projection(self.dropout(pooled)))
-        return self.classifier(self.dropout(hidden))
+        return self.classifier(self.dropout(hidden))   # (B, 2) logits
 
 
 # 工厂函数：按 spec.kind 实例化上面三种架构之一。
@@ -215,11 +233,14 @@ def build_classifier(spec, vocab_size: int = 0, pad_id: int = 0) -> nn.Module:
     """
     model_name = resolve_model_name(spec.model_name)
     if spec.kind == "bert":
+        # mlp_head=True  -> 两层 MLP（非线性）头，当前五个分类器都走这条
+        # mlp_head=False -> HF 自带的单层线性头（仅兼容旧 checkpoint 时使用）
         if getattr(spec, "mlp_head", False):
             return MLPTransformerClassifier(model_name, dropout=spec.dropout,
                                             freeze_layers=spec.freeze_layers)
         return TransformerClassifier(model_name, dropout=spec.dropout,
                                      freeze_layers=spec.freeze_layers)
+    # 以下两种是特殊结构：已从当前级联池退役，仅用于加载旧权重做对比
     if spec.kind == "roberta_fusion":
         return RoBertFusionClassifier(model_name, dropout=spec.dropout,
                                       freeze_layers=spec.freeze_layers)

@@ -33,18 +33,23 @@ class ActorCritic(nn.Module):
     def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 64,
                  num_classes: int = 2):
         super().__init__()
+        # 策略主干：(6 维状态) -> 64 维隐层 -> Tanh；Tanh 是唯一的非线性
         self.policy_body = nn.Sequential(nn.Linear(state_dim, hidden_dim), nn.Tanh())
+        # 策略头：64 -> 9 维动作 logits（5 个模型 + 4 个判定/升级动作）
         self.policy_head = nn.Linear(hidden_dim, action_dim)
+        # 价值网络单独一路，不与策略共享参数，避免价值损失干扰策略梯度
         self.critic = nn.Sequential(
             nn.Linear(state_dim, hidden_dim), nn.Tanh(), nn.Linear(hidden_dim, 1),
         )
+        # 辅助分类头：挂在策略主干的隐层上，只在训练时用标签做交叉熵（aux_coef 控制权重）
         self.aux_head = nn.Linear(hidden_dim, num_classes)
 
     def forward(self, state: torch.Tensor, mask: torch.Tensor):
         hidden = self.policy_body(state)
+        # 非法动作的 logit 置为 -1e9：softmax 后概率≈0，采样与 argmax 都不会选到
         logits = self.policy_head(hidden).masked_fill(~mask, -1e9)
-        value = self.critic(state).squeeze(-1)
-        aux_logits = self.aux_head(hidden)
+        value = self.critic(state).squeeze(-1)      # 状态价值 V(s)，供 GAE 使用
+        aux_logits = self.aux_head(hidden)          # 辅助监督，不影响动作选择
         return logits, value, aux_logits
 
     # 按当前策略采样一个动作，同时返回 log 概率、状态价值、辅助 logits 和熵
@@ -280,11 +285,14 @@ def ppo_update(policy: ActorCritic, optimizer: torch.optim.Optimizer,
 # 每个 epoch 打乱样本 → 切 batch → 采样轨迹 → PPO 更新，最后汇总并打印每轮统计。
 def train_ppo(env, cfg: PPOConfig, device: torch.device, reward_cfg: RewardConfig,
               log=print, val_env=None, val_metric: str = "reward",
+              min_select_epoch: int = 0,
               ) -> Tuple[ActorCritic, List[Dict[str, float]]]:
     """训练主循环。
 
     给定 ``val_env`` 时，每轮结束在验证集上做一次贪心评估，按 ``val_metric``
     （reward / f1 / accuracy）保留最好的一轮策略；没有验证集时返回最后一轮。
+    ``min_select_epoch``：前 N 轮不参与选择。欠训练阶段调用次数少、时间惩罚小，
+    val_reward 反而偏高，不排除的话容易选中没学完的策略。
     """
     policy = ActorCritic(env.obs_dim, env.action_dim, cfg.hidden_dim).to(device)
     optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr)
@@ -330,7 +338,7 @@ def train_ppo(env, cfg: PPOConfig, device: torch.device, reward_cfg: RewardConfi
                 score = val_metrics["accuracy"]
             else:
                 score = val_metrics["mean_reward"]
-            if score > best_score:
+            if score > best_score and (epoch + 1) > min_select_epoch:
                 best_score = score
                 best_epoch = epoch + 1
                 best_state = {k: v.detach().cpu().clone()
@@ -352,7 +360,10 @@ def train_ppo(env, cfg: PPOConfig, device: torch.device, reward_cfg: RewardConfi
 
     if best_state is not None:
         policy.load_state_dict(best_state)
-        log(f"PPO best epoch by validation {val_metric}: {best_epoch}/{cfg.epochs}")
+        log(f"PPO best epoch by validation {val_metric}: {best_epoch}/{cfg.epochs}"
+            f"  (first {min_select_epoch} epoch(s) excluded)")
+    else:
+        log(f"PPO no epoch past {min_select_epoch} qualified; keeping the last epoch")
     return policy, history
 
 

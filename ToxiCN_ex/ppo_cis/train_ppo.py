@@ -124,9 +124,11 @@ def main():
     parser.add_argument("--test_json", nargs="+", default=None,
                         help="测试集 JSON 路径，可传多个；策略只训练一次，"
                              "逐个测试集评估并各写一套结果文件（默认 ToxiCN/data/test.json）")
-    parser.add_argument("--val_metric", default="reward",
+    parser.add_argument("--val_metric", default="f1",
                         choices=["reward", "f1", "accuracy"],
                         help="用 ppo_dev 上的哪个指标选择最佳 epoch")
+    parser.add_argument("--min_select_epoch", default=3, type=int,
+                        help="前 N 轮不参与最佳 epoch 选择（避免选中欠训练的策略）")
     parser.add_argument("--epochs", default=10, type=int)
     parser.add_argument("--batch_size", default=256, type=int)
     parser.add_argument("--update_epochs", default=10, type=int)
@@ -223,7 +225,8 @@ def main():
                      stage2_priority=stage2_priority)
     # 4) 训练 PPO 策略（5 个分类器全程冻结）
     policy, history = train_ppo(train_env, ppo_cfg, ppo_device, reward_cfg,
-                                val_env=val_env, val_metric=args.val_metric)
+                                val_env=val_env, val_metric=args.val_metric,
+                                min_select_epoch=args.min_select_epoch)
     ppo_val_metrics = evaluate_policy(policy, val_env, ppo_device)
     print("PPO validation (best epoch): acc={:.4f} f1={:.4f} calls={:.2f} "
           "lat={:.2f}ms thr={:.1f}".format(
@@ -254,9 +257,17 @@ def main():
         classifier_metrics = load_json(metrics_path)
 
     # 验证集上表现最好的一轮（train_ppo 返回的就是这一轮权重）。
+    # 前 min_select_epoch 轮不参与选择：欠训练阶段 val_reward 常因调用次数少、
+    # 时间惩罚小反而偏高，直接取全局最大值容易选中没学完的策略。
     val_key = {"reward": "val_reward", "f1": "val_f1",
                "accuracy": "val_accuracy"}[args.val_metric]
-    best_epoch = max(history, key=lambda h: h.get(val_key, float("-inf")))["epoch"]
+    candidates = [h for h in history if h["epoch"] > args.min_select_epoch]
+    if not candidates:
+        candidates = history
+    best_epoch = max(candidates, key=lambda h: h.get(val_key, float("-inf")))["epoch"]
+    print(f"Best epoch selection: metric={args.val_metric}, "
+          f"excluded first {args.min_select_epoch} epoch(s), "
+          f"selected epoch {best_epoch}")
 
     # 训练侧全部样本，用于给额外的测试集做跨集去重（四个划分互不相交，拼起来就是全集）。
     all_train_rows = (splits["clf_train"] + splits["clf_dev"]

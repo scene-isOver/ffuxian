@@ -94,11 +94,13 @@ def build_splits(cfg: DataConfig) -> Dict[str, list]:
     test_rows, test_stats = build_test_split(cfg, train_rows)
 
     labels = [row["label"] for row in train_rows]
+    # 先切出 35%（val_ratio 0.10 + ppo_ratio 0.25）作为"验证 + 策略"池，剩 65% 训练分类器
     temp_size = cfg.val_ratio + cfg.ppo_ratio
     train_part, temp_part = train_test_split(
         train_rows, test_size=temp_size, stratify=labels, random_state=cfg.seed
     )
-    # clf_dev 与 ppo 部分按 val_ratio : ppo_ratio 切；ppo 部分再切出策略验证集。
+    # clf_dev 与 ppo 部分按 val_ratio : ppo_ratio 切（0.10 : 0.25，即 dev 约占 28.6%）；
+    # stratify 保证每个划分的阳性比例与整体一致，避免抽样偏差。
     dev_share = cfg.val_ratio / temp_size
     temp_labels = [row["label"] for row in temp_part]
     dev_part, ppo_part = train_test_split(
