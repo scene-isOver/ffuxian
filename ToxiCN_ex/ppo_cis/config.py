@@ -39,8 +39,8 @@ from typing import List, Optional, Sequence, Tuple
 # / ppo（策略）/ cache（分词缓存）/ reports（结果表与图）。
 PACKAGE_DIR = Path(__file__).resolve().parent
 TOXICN_EX_DIR = PACKAGE_DIR.parent
-DATA_DIR = TOXICN_EX_DIR / "ToxiCN" / "data"
-LEXICON_DIR = TOXICN_EX_DIR / "ToxiCN" / "lexicon"
+DATA_DIR = TOXICN_EX_DIR / "COLD" / "data"
+LEXICON_DIR = TOXICN_EX_DIR / "COLD" / "lexicon"
 
 ARTIFACT_DIR = PACKAGE_DIR / "artifacts"
 CLASSIFIER_DIR = ARTIFACT_DIR / "classifiers"
