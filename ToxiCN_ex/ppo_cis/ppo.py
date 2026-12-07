@@ -33,23 +33,18 @@ class ActorCritic(nn.Module):
     def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 64,
                  num_classes: int = 2):
         super().__init__()
-        # 策略主干：(6 维状态) -> 64 维隐层 -> Tanh；Tanh 是唯一的非线性
         self.policy_body = nn.Sequential(nn.Linear(state_dim, hidden_dim), nn.Tanh())
-        # 策略头：64 -> 9 维动作 logits（5 个模型 + 4 个判定/升级动作）
         self.policy_head = nn.Linear(hidden_dim, action_dim)
-        # 价值网络单独一路，不与策略共享参数，避免价值损失干扰策略梯度
         self.critic = nn.Sequential(
             nn.Linear(state_dim, hidden_dim), nn.Tanh(), nn.Linear(hidden_dim, 1),
         )
-        # 辅助分类头：挂在策略主干的隐层上，只在训练时用标签做交叉熵（aux_coef 控制权重）
         self.aux_head = nn.Linear(hidden_dim, num_classes)
 
     def forward(self, state: torch.Tensor, mask: torch.Tensor):
         hidden = self.policy_body(state)
-        # 非法动作的 logit 置为 -1e9：softmax 后概率≈0，采样与 argmax 都不会选到
         logits = self.policy_head(hidden).masked_fill(~mask, -1e9)
-        value = self.critic(state).squeeze(-1)      # 状态价值 V(s)，供 GAE 使用
-        aux_logits = self.aux_head(hidden)          # 辅助监督，不影响动作选择
+        value = self.critic(state).squeeze(-1)
+        aux_logits = self.aux_head(hidden)
         return logits, value, aux_logits
 
     # 按当前策略采样一个动作，同时返回 log 概率、状态价值、辅助 logits 和熵
@@ -85,11 +80,10 @@ def collect_rollout(env, policy: ActorCritic, device: torch.device,
                     reward_cfg: RewardConfig, explore_decide: float = 0.0) -> Rollout:
     """Run one full episode set (``env`` must already be reset).
 
-    ``explore_decide`` picks a uniformly random legal termination action on a
-    fraction of the samples.  Without it the "decide" actions are sampled too
-    rarely to ever get a gradient and the policy collapses into calling every
-    classifier; drawing uniformly (instead of following the threshold rule)
-    keeps the extra samples free of any hand-written policy bias.
+    ``explore_decide`` forces an early decision on a fraction of the samples
+    where the confidence gate allows it.  Without it the "decide" actions are
+    sampled too rarely to ever get a gradient, and the policy collapses into
+    calling every classifier.
     """
     n = env.n
     obs_list, mask_list, action_list, logp_list = [], [], [], []
@@ -112,18 +106,25 @@ def collect_rollout(env, policy: ActorCritic, device: torch.device,
         dist = Categorical(logits=logits)
         sampled = dist.sample()
 
-        # 强制探索：以 explore_decide 的概率在当前合法的判定动作里均匀采样，
-        # 只保证判定动作有样本量、拿得到梯度。这里刻意不按阈值挑动作，
-        # 否则等于把固定级联的行为当作示范喂给策略。
+        # 强制探索：以 explore_decide 的概率把“本该判定”的样本强制走判定动作，
+        # 否则判定动作采样太少、拿不到梯度，策略会退化成“把所有分类器都调一遍”。
         if explore_decide > 0.0:
-            decide_ok = mask_v[:, env.K:]
+            decide_ok = mask_v[:, env.K:env.K + 2]
             can_decide = decide_ok.any(dim=1)
             force_mask = (torch.rand(can_decide.shape, device=device) < explore_decide) & can_decide
             if bool(force_mask.any()):
-                idx = force_mask.nonzero(as_tuple=True)[0]
-                legal = decide_ok[idx].float()
-                chosen = torch.multinomial(legal, 1).squeeze(1) + env.K
-                sampled[idx] = chosen
+                used_mask = state_v >= 0
+                mean_p = ((state_v * used_mask).sum(dim=1)
+                          / used_mask.sum(dim=1).clamp(min=1))
+                prefer = torch.where(
+                    1.0 - mean_p >= env.threshold,
+                    torch.full_like(sampled, env.K + 1),
+                    torch.full_like(sampled, env.K))
+                other = torch.where(prefer == env.K, env.K + 1, env.K)
+                prefer_ok = decide_ok.gather(
+                    1, (prefer - env.K).unsqueeze(1)).squeeze(1)
+                chosen = torch.where(prefer_ok, prefer, other)
+                sampled = torch.where(force_mask, chosen, sampled)
 
         actions[valid] = sampled.cpu()
         log_probs[valid] = dist.log_prob(sampled).cpu()
@@ -158,23 +159,6 @@ def collect_rollout(env, policy: ActorCritic, device: torch.device,
     target = torch.where(has_done, first_done, fallback)
     rewards_t[target, torch.arange(n)] += share
 
-    # 原文 Eq.(7) 的批量门控：整批准确率低于 gate_l 时整体打折、高于 gate_u 时整体加成。
-    # 它只缩放奖励幅度，既不改变动作合法性，也不向策略注入任何人工判定阈值。
-    decided = env.pred >= 0
-    batch_acc = (float((env.pred[decided] == env.cur_labels[decided]).float().mean())
-                 if bool(decided.any()) else 0.0)
-    if reward_cfg.gate_theta > 0.0:
-        if batch_acc < reward_cfg.gate_l:
-            gate_scale = max(0.0, 1.0 - reward_cfg.gate_theta
-                             * (reward_cfg.gate_l - batch_acc))
-        elif batch_acc > reward_cfg.gate_u:
-            gate_scale = 1.0 + reward_cfg.gate_theta * (batch_acc - reward_cfg.gate_u)
-        else:
-            gate_scale = 1.0
-        rewards_t = rewards_t * gate_scale
-    else:
-        gate_scale = 1.0
-
     # 整批统计：总奖励、平均调用次数、吞吐 psi、从未升级到第二阶段的样本比例
     stats = {
         "episode_reward": float(rewards_t[stack(valid_list)].sum()),
@@ -182,9 +166,6 @@ def collect_rollout(env, policy: ActorCritic, device: torch.device,
         "throughput_psi": float(psi),
         # 完全没有升级到第二阶段的样本比例：衡量策略“该不该跳”的行为
         "no_escalate_rate": float((env.stage == 1).float().mean()),
-        # Eq.(7) 门控用的整批准确率与缩放系数，便于观察策略是否被打折
-        "batch_acc": batch_acc,
-        "gate_scale": gate_scale,
     }
     return Rollout(
         obs=stack(obs_list),
@@ -285,14 +266,11 @@ def ppo_update(policy: ActorCritic, optimizer: torch.optim.Optimizer,
 # 每个 epoch 打乱样本 → 切 batch → 采样轨迹 → PPO 更新，最后汇总并打印每轮统计。
 def train_ppo(env, cfg: PPOConfig, device: torch.device, reward_cfg: RewardConfig,
               log=print, val_env=None, val_metric: str = "reward",
-              min_select_epoch: int = 0,
               ) -> Tuple[ActorCritic, List[Dict[str, float]]]:
     """训练主循环。
 
     给定 ``val_env`` 时，每轮结束在验证集上做一次贪心评估，按 ``val_metric``
     （reward / f1 / accuracy）保留最好的一轮策略；没有验证集时返回最后一轮。
-    ``min_select_epoch``：前 N 轮不参与选择。欠训练阶段调用次数少、时间惩罚小，
-    val_reward 反而偏高，不排除的话容易选中没学完的策略。
     """
     policy = ActorCritic(env.obs_dim, env.action_dim, cfg.hidden_dim).to(device)
     optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr)
@@ -338,7 +316,7 @@ def train_ppo(env, cfg: PPOConfig, device: torch.device, reward_cfg: RewardConfi
                 score = val_metrics["accuracy"]
             else:
                 score = val_metrics["mean_reward"]
-            if score > best_score and (epoch + 1) > min_select_epoch:
+            if score > best_score:
                 best_score = score
                 best_epoch = epoch + 1
                 best_state = {k: v.detach().cpu().clone()
@@ -360,10 +338,7 @@ def train_ppo(env, cfg: PPOConfig, device: torch.device, reward_cfg: RewardConfi
 
     if best_state is not None:
         policy.load_state_dict(best_state)
-        log(f"PPO best epoch by validation {val_metric}: {best_epoch}/{cfg.epochs}"
-            f"  (first {min_select_epoch} epoch(s) excluded)")
-    else:
-        log(f"PPO no epoch past {min_select_epoch} qualified; keeping the last epoch")
+        log(f"PPO best epoch by validation {val_metric}: {best_epoch}/{cfg.epochs}")
     return policy, history
 
 
