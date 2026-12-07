@@ -7,14 +7,14 @@
     "fnr": 0.18243243243243243,
     "fpr": 0.2329367564182843,
     "loss": 0.5765033895710865,
-    "latency_sec": 0.0002343229687497228,
-    "latency_ms": 0.2343229687497228,
-    "throughput": 4267.614076996807,
+    "latency_sec": 0.0002505553906303248,
+    "latency_ms": 0.25055539063032484,
+    "throughput": 3991.133447515496,
     "measured_samples": 1280,
     "best_epoch": 3,
     "n_train": 25647,
     "n_test": 5266,
-    "model_name": "D:/models/bert-tiny-chinese"
+    "model_name": "D:\\models\\ppo_cis_models\\bert-tiny-chinese"
   },
   "_meta": {
     "loss": "CrossEntropyLoss",
@@ -29,14 +29,14 @@
     "fnr": 0.1472007722007722,
     "fpr": 0.23512836568566062,
     "loss": 0.55306943425213,
-    "latency_sec": 0.00017441492187515452,
-    "latency_ms": 0.1744149218751545,
-    "throughput": 5733.454392828819,
+    "latency_sec": 0.00017448234375478934,
+    "latency_ms": 0.17448234375478933,
+    "throughput": 5731.238923551835,
     "measured_samples": 1280,
     "best_epoch": 3,
     "n_train": 25647,
     "n_test": 5266,
-    "model_name": "D:/models/chinese_roberta_L-4_H-256"
+    "model_name": "D:\\models\\ppo_cis_models\\chinese_roberta_L-4_H-256"
   },
   "bert": {
     "accuracy": 0.8176984428408659,
@@ -46,14 +46,14 @@
     "fnr": 0.14092664092664092,
     "fpr": 0.20914214151534127,
     "loss": 0.7427325320966316,
-    "latency_sec": 0.0009635818749984537,
-    "latency_ms": 0.9635818749984537,
-    "throughput": 1037.7945309542115,
+    "latency_sec": 0.00110051015622048,
+    "latency_ms": 1.10051015622048,
+    "throughput": 908.6694878258412,
     "measured_samples": 640,
     "best_epoch": 2,
     "n_train": 25647,
     "n_test": 5266,
-    "model_name": "D:/models/bert-base-chinese"
+    "model_name": "D:\\models\\ppo_cis_models\\bert-base-chinese"
   },
   "roberta_plain": {
     "accuracy": 0.8192176224838588,
@@ -63,14 +63,14 @@
     "fnr": 0.13706563706563707,
     "fpr": 0.20914214151534127,
     "loss": 0.6122536659240723,
-    "latency_sec": 0.0009192342187503755,
-    "latency_ms": 0.9192342187503755,
-    "throughput": 1087.8620264587398,
+    "latency_sec": 0.0011415945312364783,
+    "latency_ms": 1.1415945312364784,
+    "throughput": 875.9677561847506,
     "measured_samples": 640,
     "best_epoch": 1,
     "n_train": 25647,
     "n_test": 5266,
-    "model_name": "D:/models/chinese-roberta-wwm-ext"
+    "model_name": "D:\\models\\ppo_cis_models\\chinese-roberta-wwm-ext"
   },
   "tke_bert": {
     "accuracy": 0.8171287504747436,
@@ -80,13 +80,13 @@
     "fnr": 0.1438223938223938,
     "fpr": 0.2082028804007514,
     "loss": 0.6338719625070871,
-    "latency_sec": 0.000927875312498827,
-    "latency_ms": 0.927875312498827,
-    "throughput": 1077.731012485866,
+    "latency_sec": 0.0009958703906249866,
+    "latency_ms": 0.9958703906249866,
+    "throughput": 1004.1467337656477,
     "measured_samples": 1280,
     "best_epoch": 1,
     "n_train": 25647,
     "n_test": 5266,
-    "model_name": "D:/models/bert-base-chinese"
+    "model_name": "D:\\models\\ppo_cis_models\\bert-base-chinese"
   }
 }
